@@ -5,3 +5,6 @@ data/
 docs/
 assets/
 __pycache__/
+tests/
+requirements-dev.txt
+.pytest_cache/

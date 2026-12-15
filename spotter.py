@@ -94,6 +94,7 @@ def get_db() -> sqlite3.Connection:
                 streamer TEXT NOT NULL,
                 display TEXT NOT NULL DEFAULT '',
                 game TEXT NOT NULL DEFAULT '',
+                game_id TEXT NOT NULL DEFAULT '',
                 UNIQUE(chat_id, streamer, game)
             );
             CREATE INDEX IF NOT EXISTS idx_follows_streamer ON follows(streamer);
@@ -110,16 +111,21 @@ def get_db() -> sqlite3.Connection:
             );
             """
         )
+        # Databases from older versions lack these columns.
+        columns = {r["name"] for r in _db.execute("PRAGMA table_info(follows)")}
+        for column in ("display", "game_id"):
+            if column not in columns:
+                _db.execute(f"ALTER TABLE follows ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         _db.commit()
     return _db
 
 
-def db_add_follow(chat_id: int, streamer: str, display: str, game: str) -> bool:
+def db_add_follow(chat_id: int, streamer: str, display: str, game: str, game_id: str = "") -> bool:
     conn = get_db()
     try:
         conn.execute(
-            "INSERT INTO follows (chat_id, streamer, display, game) VALUES (?, ?, ?, ?)",
-            (chat_id, streamer, display, game),
+            "INSERT INTO follows (chat_id, streamer, display, game, game_id) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, streamer, display, game, game_id),
         )
         conn.commit()
         return True
@@ -180,7 +186,17 @@ def db_count_follows(chat_id: int) -> int:
 
 
 def db_all_follows() -> list[dict]:
-    return [dict(r) for r in get_db().execute("SELECT chat_id, streamer, display, game FROM follows")]
+    return [dict(r) for r in get_db().execute("SELECT chat_id, streamer, display, game, game_id FROM follows")]
+
+
+def db_follows_missing_game_id() -> list[str]:
+    rows = get_db().execute("SELECT DISTINCT game FROM follows WHERE game != '' AND game_id = ''")
+    return [r["game"] for r in rows]
+
+
+def db_set_game_id(game: str, game_id: str):
+    get_db().execute("UPDATE follows SET game_id = ? WHERE game = ? AND game_id = ''", (game_id, game))
+    get_db().commit()
 
 
 def db_notified_set() -> set[tuple[int, str, str]]:
@@ -392,8 +408,8 @@ async def cmd_donate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Spotter is free. If it's useful to you, you can chip in here: {DONATE_URL}")
 
 
-async def add_follow(update: Update, login_or_user: str | dict, game_name: str) -> str:
-    """Add a follow and return the reply text."""
+async def add_follow(update: Update, login_or_user: str | dict, game: dict | None) -> str:
+    """Add a follow and return the reply text. game is a Twitch game, or None for any game."""
     chat_id = update.effective_chat.id
     if db_count_follows(chat_id) >= MAX_FOLLOWS:
         return f"You're at the limit of {MAX_FOLLOWS} follows. Remove one with /list first."
@@ -401,7 +417,8 @@ async def add_follow(update: Update, login_or_user: str | dict, game_name: str) 
     if not user:
         return f'There\'s no Twitch channel called "{login_or_user}".'
     name = user["display_name"]
-    if not db_add_follow(chat_id, user["login"], name, game_name):
+    game_name, game_id = (game["name"], game["id"]) if game else ("", "")
+    if not db_add_follow(chat_id, user["login"], name, game_name, game_id):
         return f"Already following {name} for {game_label(game_name)}."
     when = f"plays {game_name}" if game_name else "goes live"
     return f"Done. I'll tell you when {name} {when}."
@@ -426,7 +443,7 @@ async def cmd_follow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f'There\'s no Twitch channel called "{login}".')
         return
 
-    game_name = ""
+    game = None
     if query:
         game = await twitch.get_game(name=query)
         if not game:
@@ -447,9 +464,8 @@ async def cmd_follow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             else:
                 await update.message.reply_text(f'Twitch has no game or category called "{query}".')
                 return
-        game_name = game["name"]
 
-    await update.message.reply_text(await add_follow(update, user, game_name))
+    await update.message.reply_text(await add_follow(update, user, game))
 
 
 async def cmd_unfollow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -520,7 +536,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not game:
             await q.edit_message_text("That game isn't on Twitch any more.")
             return
-        await q.edit_message_text(await add_follow(update, login, game["name"]))
+        await q.edit_message_text(await add_follow(update, login, game))
 
 
 async def on_membership(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -620,34 +636,61 @@ async def alert_sender(app: Application):
         await asyncio.sleep(1 / SEND_RATE)
 
 
+def plays(follow: dict, stream: dict | None) -> bool:
+    """Does this live stream satisfy the follow? Games match by Twitch ID, which survives renames."""
+    if not stream:
+        return False
+    if not follow["game"]:
+        return True
+    if follow["game_id"]:
+        return stream.get("game_id") == follow["game_id"]
+    return stream.get("game_name", "").lower() == follow["game"].lower()
+
+
+async def fill_game_ids():
+    """Look up IDs for follows saved by older versions, which only stored the game's name."""
+    for name in db_follows_missing_game_id():
+        game = await twitch.get_game(name=name)
+        if game:
+            db_set_game_id(name, game["id"])
+            log.info("Saved Twitch ID %s for %s", game["id"], name)
+
+
+async def check_once(last_seen: dict[str, str] | None) -> dict[str, str]:
+    """One Twitch check: queue alerts and return what each live streamer is playing (game IDs).
+
+    last_seen is the previous check's result, or None right after startup.
+    """
+    await fill_game_ids()
+    follows = db_all_follows()
+    live = await twitch.get_streams(sorted({f["streamer"] for f in follows})) if follows else {}
+    notified = db_notified_set()
+    to_add, to_remove = [], []
+
+    for f in follows:
+        key = (f["chat_id"], f["streamer"], f["game"].lower())
+        stream = live.get(f["streamer"])
+        match = plays(f, stream)
+
+        if match and key not in notified:
+            to_add.append(key)
+            # Switched: they were already live at the last check, but on a different game.
+            was = (last_seen or {}).get(f["streamer"])
+            switched = bool(f["game"]) and was is not None and was != stream.get("game_id", "")
+            _queue.put_nowait(build_alert(f, stream, switched))
+            log.info("Alert: %s -> %s playing %s", f["chat_id"], f["streamer"], stream.get("game_name"))
+        elif not match and key in notified:
+            to_remove.append(key)
+
+    db_update_notified(to_add, to_remove)
+    return {login: st.get("game_id", "") for login, st in live.items()}
+
+
 async def poll_twitch():
-    # Game each streamer was playing at the last poll; None until the first poll succeeds.
     last_seen: dict[str, str] | None = None
     while True:
         try:
-            follows = db_all_follows()
-            live = await twitch.get_streams(sorted({f["streamer"] for f in follows})) if follows else {}
-            notified = db_notified_set()
-            to_add, to_remove = [], []
-
-            for f in follows:
-                key = (f["chat_id"], f["streamer"], f["game"].lower())
-                stream = live.get(f["streamer"])
-                playing = (stream or {}).get("game_name", "")
-                match = bool(stream) and (not f["game"] or playing.lower() == f["game"].lower())
-
-                if match and key not in notified:
-                    to_add.append(key)
-                    # Switched: they were already live last poll, but on a different game.
-                    was = (last_seen or {}).get(f["streamer"])
-                    switched = bool(f["game"]) and was is not None and was.lower() != playing.lower()
-                    _queue.put_nowait(build_alert(f, stream, switched))
-                    log.info("Alert: %s -> %s playing %s", f["chat_id"], f["streamer"], playing)
-                elif not match and key in notified:
-                    to_remove.append(key)
-
-            db_update_notified(to_add, to_remove)
-            last_seen = {login: s.get("game_name", "") for login, s in live.items()}
+            last_seen = await check_once(last_seen)
         except httpx.HTTPError as err:
             log.warning("Twitch check failed: %s", err)
         except Exception:

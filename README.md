@@ -95,6 +95,15 @@ set -a && . ./.env && set +a
 DATA_DIR=./data python spotter.py
 ```
 
+## Development
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests
+```
+
+The tests use a fake Twitch and a throwaway database, so they need no tokens. GitHub Actions runs them on every push and pull request, and only builds the image if they pass.
+
 ## License
 
 [MIT](LICENSE). Spotter isn't affiliated with Twitch or Telegram.
