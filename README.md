@@ -30,6 +30,7 @@ Open [@SpotterLiveBot](https://t.me/SpotterLiveBot) and send:
 | `/follow xqc Minecraft` | Alert me only when xqc is playing Minecraft |
 | `/list` | Show my follows; tap one to remove it |
 | `/unfollow xqc` | Stop following xqc |
+| `/feedback your message` | Send ideas or report a problem to whoever runs the bot |
 
 If a game name is ambiguous, Spotter shows the closest Twitch categories as buttons. Each alert has the stream's preview image, title, viewer count and a **Watch on Twitch** button. Spotter doesn't repeat itself: after an alert you hear nothing more until they go offline, or switch away from your game and back to it.
 
@@ -37,7 +38,9 @@ If a game name is ambiguous, Spotter shows the closest Twitch categories as butt
 
 ## Privacy
 
-Spotter stores your chat ID, the streamers and games you follow, and a count of alerts sent. Nothing else: no names, no messages. Block the bot or remove it from a group and that chat's data is deleted.
+Spotter stores your chat ID, whether it's a private chat or a group, when you first and last used it, the streamers and games you follow, and a count of alerts sent. It doesn't store names or messages. Block the bot or remove it from a group and that chat's data is deleted; only an anonymous count of chats that left remains.
+
+If you use `/feedback`, your message goes to whoever runs the bot along with your Telegram name and username, so they can answer. It isn't saved.
 
 ## Run your own
 
@@ -78,7 +81,7 @@ All settings go in `.env`.
 | `TWITCH_CLIENT_ID` | | Required. From the Twitch developer console |
 | `TWITCH_CLIENT_SECRET` | | Required |
 | `ALLOWED_USERS` | empty | Comma-separated Telegram user IDs. Empty means anyone can use your bot |
-| `ADMIN_USER_ID` | | Your Telegram user ID; enables `/stats` |
+| `ADMIN_USER_ID` | | Your Telegram user ID. Enables `/stats` (users, new and active this week, follows, alerts) and sends `/feedback` messages to you; answer them with `/reply <chat id> <message>`. Without it, `/feedback` points people to GitHub issues |
 | `DONATE_URL` | | A tip link. Adds `/donate` and a one-time thank-you note after a chat's 50th alert |
 | `POLL_INTERVAL` | `30` | Seconds between Twitch checks |
 | `MAX_FOLLOWS` | `10` | Follows allowed per chat |

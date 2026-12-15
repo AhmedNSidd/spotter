@@ -109,7 +109,25 @@ def get_db() -> sqlite3.Connection:
                 notification_count INTEGER NOT NULL DEFAULT 0,
                 donate_nudged INTEGER NOT NULL DEFAULT 0
             );
+            -- One row per chat that has used the bot. Times are Unix seconds; 0 means unknown.
+            CREATE TABLE IF NOT EXISTS chats (
+                chat_id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                first_seen INTEGER NOT NULL,
+                last_active INTEGER NOT NULL
+            );
+            -- Running totals that outlive the chats they count, e.g. chats that left.
+            CREATE TABLE IF NOT EXISTS counters (
+                name TEXT PRIMARY KEY,
+                value INTEGER NOT NULL DEFAULT 0
+            );
             """
+        )
+        # Chats from before usage tracking: known to exist, but not when they joined.
+        _db.execute(
+            "INSERT OR IGNORE INTO chats (chat_id, kind, first_seen, last_active) "
+            "SELECT chat_id, CASE WHEN chat_id > 0 THEN 'private' ELSE 'group' END, 0, 0 "
+            "FROM (SELECT chat_id FROM follows UNION SELECT chat_id FROM user_stats)"
         )
         # Databases from older versions lack these columns.
         columns = {r["name"] for r in _db.execute("PRAGMA table_info(follows)")}
@@ -159,15 +177,19 @@ def db_delete_follows(chat_id: int, streamer: str, game: str | None = None) -> i
 
 def db_remove_chat(chat_id: int):
     conn = get_db()
-    for table in ("follows", "notified", "user_stats"):
+    for table in ("follows", "notified", "user_stats", "chats"):
         conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
+    conn.execute(
+        "INSERT INTO counters (name, value) VALUES ('chats_left', 1) "
+        "ON CONFLICT(name) DO UPDATE SET value = value + 1"
+    )
     conn.commit()
     log.info("Removed all data for chat %s", chat_id)
 
 
 def db_migrate_chat(old_id: int, new_id: int):
     conn = get_db()
-    for table in ("follows", "notified", "user_stats"):
+    for table in ("follows", "notified", "user_stats", "chats"):
         conn.execute(f"UPDATE OR IGNORE {table} SET chat_id = ? WHERE chat_id = ?", (new_id, old_id))
     conn.commit()
     log.info("Chat %s became %s", old_id, new_id)
@@ -232,13 +254,33 @@ def db_mark_nudged(chat_id: int):
     get_db().commit()
 
 
-def db_stats() -> dict:
+def db_touch_chat(chat_id: int, kind: str, now: float | None = None):
+    """Record that a chat used the bot."""
+    now = int(now or time.time())
+    kind = "private" if kind == ChatType.PRIVATE else "group"
     conn = get_db()
+    conn.execute(
+        "INSERT INTO chats (chat_id, kind, first_seen, last_active) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET last_active = excluded.last_active",
+        (chat_id, kind, now, now),
+    )
+    conn.commit()
+
+
+def db_stats(now: float | None = None) -> dict:
+    week_ago = int(now or time.time()) - 7 * 86400
+    conn = get_db()
+    one = lambda sql, *args: conn.execute(sql, args).fetchone()[0]  # noqa: E731
     return {
-        "chats": conn.execute("SELECT COUNT(DISTINCT chat_id) FROM follows").fetchone()[0],
-        "follows": conn.execute("SELECT COUNT(*) FROM follows").fetchone()[0],
-        "streamers": conn.execute("SELECT COUNT(DISTINCT streamer) FROM follows").fetchone()[0],
-        "alerts": conn.execute("SELECT COALESCE(SUM(notification_count), 0) FROM user_stats").fetchone()[0],
+        "people": one("SELECT COUNT(*) FROM chats WHERE kind = 'private'"),
+        "groups": one("SELECT COUNT(*) FROM chats WHERE kind = 'group'"),
+        "new_week": one("SELECT COUNT(*) FROM chats WHERE first_seen >= ?", week_ago),
+        "active_week": one("SELECT COUNT(*) FROM chats WHERE last_active >= ?", week_ago),
+        "no_follows": one("SELECT COUNT(*) FROM chats WHERE chat_id NOT IN (SELECT chat_id FROM follows)"),
+        "left": one("SELECT COALESCE(MAX(value), 0) FROM counters WHERE name = 'chats_left'"),
+        "follows": one("SELECT COUNT(*) FROM follows"),
+        "streamers": one("SELECT COUNT(DISTINCT streamer) FROM follows"),
+        "alerts": one("SELECT COALESCE(SUM(notification_count), 0) FROM user_stats"),
     }
 
 
@@ -369,6 +411,7 @@ async def gate(update: Update, manage: bool = False) -> bool:
     if manage and not await can_manage(update):
         await say("Only group admins can change this group's follows.")
         return False
+    db_touch_chat(update.effective_chat.id, update.effective_chat.type)
     return True
 
 
@@ -386,6 +429,8 @@ def help_text() -> str:
         "",
         "/list  your follows, tap one to remove it",
         "/unfollow <code>streamer [game]</code>",
+        "",
+        "/feedback <code>message</code>  ideas, bugs, anything",
     ]
     if DONATE_URL:
         lines.append("/donate  support the project")
@@ -503,13 +548,88 @@ async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_list(update)
 
 
+def is_admin(update: Update) -> bool:
+    return bool(ADMIN_USER_ID) and update.effective_user.id == ADMIN_USER_ID
+
+
+def stats_text(st: dict) -> str:
+    return "\n".join([
+        f"People: {st['people']}   Groups: {st['groups']}",
+        f"New this week: {st['new_week']}",
+        f"Active this week: {st['active_week']}",
+        f"Never followed anyone: {st['no_follows']}",
+        f"Blocked or removed the bot: {st['left']}",
+        "",
+        f"Follows: {st['follows']} across {st['streamers']} streamers",
+        f"Alerts sent: {st['alerts']:,}",
+    ])
+
+
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ADMIN_USER_ID or update.effective_user.id != ADMIN_USER_ID:
+    if is_admin(update):
+        await update.message.reply_text(stats_text(db_stats()))
+
+
+def command_text(update: Update) -> str:
+    """Everything after the command, with line breaks kept (ctx.args would drop them)."""
+    parts = (update.message.text or "").split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+async def cmd_feedback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update):
         return
-    s = db_stats()
-    await update.message.reply_text(
-        f"{s['chats']} chats · {s['follows']} follows · {s['streamers']} streamers · {s['alerts']} alerts sent"
+    text = command_text(update)[:3000]
+    if not text:
+        await update.message.reply_text(
+            "Write your message after the command, like this:\n\n/feedback it would be great if..."
+        )
+        return
+    issues = f"{REPO_URL}/issues"
+    if not ADMIN_USER_ID:
+        await update.message.reply_text(
+            f"Whoever runs this bot hasn't set up feedback. You can open an issue on GitHub instead: {issues}",
+            link_preview_options=NO_PREVIEW,
+        )
+        return
+
+    user, chat = update.effective_user, update.effective_chat
+    who = e(user.full_name) + (f" (@{e(user.username)})" if user.username else "")
+    where = f" in {e(chat.title or 'a group')}" if is_group(update) else ""
+    report = (
+        f"💬 <b>Feedback</b> from {who}{where}\n\n{e(text)}\n\n"
+        f"Answer with: <code>/reply {chat.id} </code>your message"
     )
+    try:
+        await ctx.bot.send_message(ADMIN_USER_ID, report, parse_mode=ParseMode.HTML)
+    except (Forbidden, BadRequest) as err:
+        log.warning("Couldn't forward feedback to the admin: %s", err)
+        await update.message.reply_text(
+            f"Sorry, that didn't go through. You can open an issue on GitHub instead: {issues}",
+            link_preview_options=NO_PREVIEW,
+        )
+        return
+    log.info("Feedback forwarded from chat %s", chat.id)
+    await update.message.reply_text("Thanks, that's been passed on.")
+
+
+async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Admin only: /reply <chat id> <message> answers someone's feedback."""
+    if not is_admin(update):
+        return
+    chat_id, _, text = command_text(update).partition(" ")
+    if not chat_id.lstrip("-").isdigit() or not text.strip():
+        await update.message.reply_text("Usage: /reply <chat id> <message>")
+        return
+    try:
+        await ctx.bot.send_message(int(chat_id), f"💬 About your feedback:\n\n{text.strip()}")
+    except Forbidden:
+        await update.message.reply_text("Not sent: they've blocked the bot or removed it.")
+        return
+    except BadRequest as err:
+        await update.message.reply_text(f"Not sent: {err.message}")
+        return
+    await update.message.reply_text("Sent.")
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -706,6 +826,7 @@ async def post_init(app: Application):
         BotCommand("list", "Your follows (tap to remove)"),
         BotCommand("unfollow", "Stop watching a streamer"),
         BotCommand("help", "How Spotter works"),
+        BotCommand("feedback", "Send ideas or report a problem"),
     ]
     if DONATE_URL:
         commands.append(BotCommand("donate", "Support the project"))
@@ -723,6 +844,7 @@ def main():
     for name, handler in [
         ("start", cmd_start), ("help", cmd_start), ("follow", cmd_follow), ("unfollow", cmd_unfollow),
         ("list", cmd_list), ("donate", cmd_donate), ("stats", cmd_stats),
+        ("feedback", cmd_feedback), ("reply", cmd_reply),
     ]:
         app.add_handler(CommandHandler(name, handler))
     app.add_handler(CallbackQueryHandler(on_button))
