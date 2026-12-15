@@ -1,0 +1,7 @@
+data/
+.env
+.git/
+.github/
+docs/
+assets/
+__pycache__/

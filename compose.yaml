@@ -1,0 +1,12 @@
+services:
+  spotter:
+    image: ghcr.io/ahmednsidd/spotter:latest
+    container_name: spotter
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
