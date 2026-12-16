@@ -255,8 +255,9 @@ def db_mark_nudged(chat_id: int):
 
 
 def db_touch_chat(chat_id: int, kind: str, now: float | None = None):
-    """Record that a chat used the bot."""
+    """Record the day a chat used the bot. Only the date is kept, not the time."""
     now = int(now or time.time())
+    now -= now % 86400
     kind = "private" if kind == ChatType.PRIVATE else "group"
     conn = get_db()
     conn.execute(

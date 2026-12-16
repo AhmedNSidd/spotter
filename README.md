@@ -38,9 +38,9 @@ If a game name is ambiguous, Spotter shows the closest Twitch categories as butt
 
 ## Privacy
 
-Spotter stores your chat ID, whether it's a private chat or a group, when you first and last used it, the streamers and games you follow, and a count of alerts sent. It doesn't store names or messages. Block the bot or remove it from a group and that chat's data is deleted; only an anonymous count of chats that left remains.
+Spotter keeps your chat ID, who you follow, and basic usage counts. It doesn't keep your name or messages, and nothing is shared. Block the bot or remove it from a group and its data is deleted.
 
-If you use `/feedback`, your message goes to whoever runs the bot along with your Telegram name and username, so they can answer. It isn't saved.
+`/feedback` includes your Telegram name so the person running the bot can reply.
 
 ## Run your own
 

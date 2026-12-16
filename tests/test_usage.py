@@ -56,6 +56,12 @@ def test_chats_are_counted_by_kind_and_activity(s):
     assert st["no_follows"] == 2
 
 
+def test_only_the_day_is_kept(s):
+    s.db_touch_chat(1, "private", 1_700_000_000 + 3600 * 15 + 1234)
+    first, last = s.get_db().execute("SELECT first_seen, last_active FROM chats").fetchone()
+    assert first == last and first % DAY == 0
+
+
 def test_leaving_deletes_the_chat_but_keeps_the_count(s):
     s.db_touch_chat(1, "private")
     s.db_add_follow(1, "nova", "Nova", "")
